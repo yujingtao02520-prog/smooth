@@ -29,6 +29,8 @@ pub struct Icon {
     pub hidden: bool,
     callback: u32,
     version: u32,
+    /// Version 4 shows the standard tooltip only when the program asks for it.
+    show_tip: bool,
 }
 
 impl Icon {
@@ -39,6 +41,11 @@ impl Icon {
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
+    }
+
+    /// Version 4 without the standard tooltip: the program draws a popup of its own.
+    pub fn own_popup(&self) -> bool {
+        self.version >= 4 && !self.show_tip && self.callback != 0
     }
 
     fn matches(&self, guid: u128, hwnd: isize, uid: u32) -> bool {
@@ -204,6 +211,10 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             }
             if r.flags & NIF_TIP.0 != 0 {
                 o.tip = r.tip.clone();
+            }
+            // The flag is about the tooltip, and may come with it or on its own.
+            if r.flags & (NIF_TIP.0 | NIF_SHOWTIP.0) != 0 {
+                o.show_tip = r.flags & NIF_SHOWTIP.0 != 0;
             }
             if r.flags & NIF_ICON.0 != 0 {
                 // No picture is one half of blinking. The icon keeps its place until the other half comes.
@@ -819,6 +830,29 @@ mod tests {
         assert_eq!((l[0].version, go(&mut l, version)), (4, Some(false)));
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    #[test]
+    fn an_icon_that_draws_its_own_popup() {
+        let mut l = vec![];
+        let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None, drop);
+        let tip = NIF_TIP.0 | NIF_MESSAGE.0;
+        assert_eq!(go(&mut l, wire(ADD, 7, tip, "Legion")), Some(true));
+        assert!(!l[0].own_popup(), "before version 4 the standard tooltip stays");
+        let mut version = wire(SETVERSION, 7, 0, "");
+        version[8 + 800] = 4;
+        assert_eq!(go(&mut l, version), Some(true));
+        assert!(l[0].own_popup());
+        assert_eq!(go(&mut l, wire(MODIFY, 7, tip | NIF_SHOWTIP.0, "Legion")), Some(true), "asking for the standard tooltip");
+        assert!(!l[0].own_popup());
+        assert_eq!(go(&mut l, wire(MODIFY, 7, NIF_ICON.0, "")), Some(false), "a picture alone leaves the tooltip as it was");
+        assert!(!l[0].own_popup());
+        assert_eq!(go(&mut l, wire(MODIFY, 7, tip, "Legion")), Some(true), "new words without the flag hide the standard tooltip again");
+        assert!(l[0].own_popup());
+        assert_eq!(go(&mut l, wire(MODIFY, 7, NIF_SHOWTIP.0, "")), Some(true), "the flag can come without new words");
+        assert!(l[0].show_tip);
+        assert!(!l[0].own_popup());
+        l[0].callback = 0;
+        assert!(!l[0].own_popup(), "nobody to tell");
     }
     /// Its program was there before us, and only ever changes it.
     #[test]
